@@ -142,6 +142,17 @@ class CFOperationStrategy(ABC):
         pass
 
     @abstractmethod
+    def spiral_simple(
+            self,
+            angle: float,
+            r0: float,
+            rF: float,
+            duration_s: float,
+            clockwise: bool = False
+    ):
+        pass
+
+    @abstractmethod
     def multiranger_push_simple(
             self,
             min_distance: float = 0.4,
@@ -312,6 +323,45 @@ class HlCommanderCFOperationImpl(CFOperationStrategy):
         self._current_yaw_rad = yaw_rad
 
         self.printDebug("finished:rotate_yaw_simple()")
+
+    def spiral_simple(
+            self,
+            angle: float,
+            r0: float,
+            rF: float,
+            duration_s: float,
+            clockwise: bool = False
+    ):
+        scf = self.getSCF()
+        if scf is None:
+            raise RuntimeError(
+                f"{self.__class__.__name__} requires a SyncCrazyflie instance"
+            )
+
+        cf = scf.cf
+        protocol_version = cf.platform.get_protocol_version()
+        if protocol_version < 8:
+            raise RuntimeError(
+                "Spiral commands require Crazyflie protocol version 8 or later"
+            )
+
+        self.printDebug(
+            "spiral_simple(): "
+            f"angle={angle}, r0={r0}, rF={rF}, duration_s={duration_s}, "
+            f"clockwise={clockwise}, ascent=0.0, sideways=False"
+        )
+
+        cf.high_level_commander.spiral(
+            angle=angle,
+            r0=r0,
+            rF=rF,
+            ascent=0.0,
+            duration_s=duration_s,
+            sideways=False,
+            clockwise=clockwise,
+        )
+
+        time.sleep(float(duration_s) + 0.1)
 
     @staticmethod
     def _validate_led_channel(name: str, value: int) -> int:
@@ -585,6 +635,20 @@ class DebugLoggingCFOperationImpl(CFOperationStrategy):
         )
         time.sleep(self.timeSleep)
 
+    def spiral_simple(
+            self,
+            angle: float,
+            r0: float,
+            rF: float,
+            duration_s: float,
+            clockwise: bool = False
+    ):
+        self.printDebug(
+            "Debug spiral: "
+            f"angle={angle}, r0={r0}, rF={rF}, duration_s={duration_s}, "
+            f"clockwise={clockwise}, ascent=0.0, sideways=False"
+        )
+
     def initialize_led_deck(self):
         self.printDebug("Debug LED deck initialized")
         return {"orientation": "debug"}
@@ -788,6 +852,18 @@ class RosTopicCFOperationImpl(CFOperationStrategy, Node):
         self.printDebug(
             f"ROS rotate_yaw_simple is not implemented yet "
             f"(yaw_deg={yaw_deg}, duration_s={duration_s})"
+        )
+
+    def spiral_simple(
+            self,
+            angle: float,
+            r0: float,
+            rF: float,
+            duration_s: float,
+            clockwise: bool = False
+    ):
+        raise NotImplementedError(
+            "Spiral control is not implemented for --dscf mode"
         )
 
     # Helper

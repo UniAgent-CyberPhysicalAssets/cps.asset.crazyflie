@@ -9,7 +9,7 @@ Endpoints*](#basic-operations).
 
 **Features**
 
-- Supported Flight Actions: TakeOff, Landing, Navigate
+- Supported Flight Operations: TakeOff, Landing, Navigate, Spiral / Circular Movement
 - State-independent Color LED deck control via `POST /set_led_color` for compatible hardware
   (RGBW channels; does not change the flight state)
 - Web-based, Terminal-based Crazyflie Controller:
@@ -55,6 +55,7 @@ Endpoints*](#basic-operations).
     - curl -d {} http://127.0.0.1:5000/begin_takeoff
     - curl -d {} http://127.0.0.1:5000/activate_idle && curl -d {} http://127.0.0.1:5000/begin_takeoff
     - curl -H "Content-Type: application/json" -d '{"yaw_deg": 90.0, "duration_s": 3.0}' http://127.0.0.1:5000/start_rotating
+    - curl -H "Content-Type: application/json" -d '{"angle": 6.283185307179586, "r0": 0.5, "rF": 0.5, "duration_s": 8.0, "clockwise": false}' http://127.0.0.1:5000/start_spiral
     - curl -d {} http://127.0.0.1:5000/begin_landing
 - **Color LED Deck** _(requires compatible Color LED hardware)_
     - Set RGBW channels (example: pink/magenta): `curl -X POST "http://127.0.0.1:5000/set_led_color" -H "Content-Type: application/json" -d '{"r":255,"g":0,"b":100,"w":0}'`
@@ -441,6 +442,64 @@ Notes:
 - Avoid sending overlapping rotation commands. Wait until the configured `duration_s` has completed before sending another rotation command.
 
 
+### Spiral / Circular Maneuver
+
+Executes a level circular or spiral-like maneuver using the Crazyflie's onboard High-Level Commander.
+
+The current cf.PyControl implementation waits for `duration_s` plus `0.1` seconds before the REST request returns.
+
+#### Endpoint
+
+`POST /start_spiral`
+
+```shell
+curl -X POST "http://127.0.0.1:5000/start_spiral" \
+  -H "Content-Type: application/json" \
+  -d '{"angle": 6.28, "r0": 0.5, "rF": 0.5, "duration_s": 8.0, "clockwise": false}'
+```
+
+#### Parameters
+
+| Field | Meaning | Default | Constraints |
+|---|---|---:|---|
+| `angle` | Angular extent in radians; `2 * pi` is one full revolution | `2 * pi` | Non-zero; absolute value must be at most `2 * pi` |
+| `r0` | Initial radius in metres | `0.5` | Greater than `0` |
+| `rF` | Final radius in metres | `0.5` | Greater than `0` |
+| `duration_s` | Maneuver duration in seconds | `8.0` | Greater than `0` |
+| `clockwise` | Selects clockwise rotation when `true` | `false` | JSON boolean |
+
+When `r0` and `rF` are equal, the command requests a circular arc.
+
+#### Example response
+
+```json
+{
+  "message": "Spiral command accepted",
+  "state": "hovering",
+  "spiral": {
+    "angle": 6.283185307179586,
+    "r0": 0.5,
+    "rF": 0.5,
+    "duration_s": 8.0,
+    "clockwise": false,
+    "ascent": 0.0,
+    "sideways": false
+  }
+}
+```
+
+The Crazyflie protocol version must be 8 or later. Invalid parameter values are returned as `400 Bad Request`. The ROS/`--dscf` implementation is intentionally unimplemented and returns `501 Not Implemented`.
+
+#### Full takeoff → circle → landing example
+
+```shell
+curl -X POST "http://127.0.0.1:5000/activate_idle" -d '{}' && \
+  curl -X POST "http://127.0.0.1:5000/begin_takeoff" -H "Content-Type: application/json" -d '{}' && \
+  curl -X POST "http://127.0.0.1:5000/start_spiral" -H "Content-Type: application/json" \
+    -d '{"angle": 6.283185307179586, "r0": 0.5, "rF": 0.5, "duration_s": 8.0, "clockwise": false}' && \
+  curl -X POST "http://127.0.0.1:5000/begin_landing" -d '{}'
+```
+
 ### Color LED Deck Control
 
 The Color LED endpoint controls a compatible Bitcraze Color LED deck directly through the Crazyflie parameter interface. It is independent of the flight state machine: changing the LED color does **not** create a state transition and does not require an activation, takeoff, or landing command. It changes LED output only; it is not a flight-control operation.
@@ -596,13 +655,13 @@ The client uses `cf_pyctrl_client.py` as the REST/WebSocket access layer.
 
 ### Multi-drone coordination
 
-The `CfPyCtrlClient` in `controller/cf.PyControl/src/client/` is a Python client wrapper for one running `cf.PyCtrl` REST/WebSocket server. It allows to coordinate multiple drones by creating one client object per `cf.PyCtrl` control server.
+The `CfPyCtrlApiClient` in `controller/cf.PyControl/src/client/` is a Python client wrapper for one running `cf.PyCtrl` REST/WebSocket server. It allows to coordinate multiple drones by creating one client object per `cf.PyCtrl` control server.
 
 The actual drone state machine runs inside the `cf.PyCtrl` server. The client only sends REST commands, reads WebSocket position data, and provides helper methods for scripted tests, keyboard control, and multi-drone coordination.
 
 Main responsibilities:
 
-- call REST endpoints such as `/activate_idle`, `/begin_takeoff`, `/begin_landing`, `/navigate`, and `/fly-trajectory`
+- call REST endpoints such as `/activate_idle`, `/begin_takeoff`, `/begin_landing`, `/navigate`, `/fly-trajectory`, and `/start_spiral`
 - read live position data from the `cf.PyCtrl` WebSocket endpoint
 - execute predefined command sequences with `timeout` and `wait_time`
 
@@ -624,9 +683,9 @@ Example for `ds-crazyflie` simulation:
 #### Use the client in Python
 
 ```python
-from cf_pyctrl_client import CfPyCtrlClient
+from cf_pyctrl_client import CfPyCtrlApiClient
 
-client = CfPyCtrlClient(
+client = CfPyCtrlApiClient(
     base_url="http://127.0.0.1:5000",
     wshost="127.0.0.1",
     wsport=8765,
@@ -637,6 +696,29 @@ client.begin_takeoff()
 client.navigate_to(0.2, 0.0, 0.5)
 client.begin_landing()
 ```
+
+#### Start a spiral with the Python client
+
+The `CfPyCtrlApiClient.start_spiral()` method calls `POST /start_spiral`. The drone must already be in `HOVERING` (for example, after `begin_takeoff()`). Equal values for `r0` and `rF` request a circular maneuver.
+
+```python
+import math
+from cf_pyctrl_client import CfPyCtrlApiClient
+
+client = CfPyCtrlApiClient(base_url="http://127.0.0.1:5000")
+client.activate_idle()
+client.begin_takeoff()
+client.start_spiral(
+    angle=2 * math.pi,
+    r0=0.5,
+    rF=0.5,
+    duration_s=8.0,
+    clockwise=False,
+)
+client.begin_landing()
+```
+
+`start_spiral()` waits for the server response; the current server implementation keeps the request open for approximately the maneuver duration before returning.
 
 Read one position sample from the WebSocket endpoint:
 
@@ -653,6 +735,8 @@ The client can execute a list of steps. Each step defines an `action`, the expec
 - `wait_time`: optional additional delay in seconds after the step completed successfully
 
 ```python
+import math
+
 sequence = [
     {
         "action": "activate_idle",
@@ -689,6 +773,16 @@ sequence = [
       "duration_s": 2.0
     },
     {
+        "action": "start_spiral",
+        "wait_state": "hovering",
+        "timeout": 10.0,
+        "angle": 2 * math.pi,
+        "r0": 0.5,
+        "rF": 0.5,
+        "duration_s": 8.0,
+        "clockwise": False,
+    },
+    {
         "action": "begin_landing",
         "wait_state": "idle",
         "timeout": 10.0,
@@ -713,10 +807,10 @@ Example with `ds-crazyflie`:
 Then create one client per server:
 
 ```python
-from cf_pyctrl_client import CfPyCtrlClient
+from cf_pyctrl_client import CfPyCtrlApiClient
 
-cf0 = CfPyCtrlClient(base_url="http://127.0.0.1:5000", wsport=8765)
-cf1 = CfPyCtrlClient(base_url="http://127.0.0.1:5001", wsport=8766)
+cf0 = CfPyCtrlApiClient(base_url="http://127.0.0.1:5000", wsport=8765)
+cf1 = CfPyCtrlApiClient(base_url="http://127.0.0.1:5001", wsport=8766)
 
 cf0.activate_idle()
 cf1.activate_idle()

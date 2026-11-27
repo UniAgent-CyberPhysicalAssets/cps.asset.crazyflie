@@ -1,11 +1,10 @@
 import asyncio
+import math
 import time
 from typing import Optional
 from cflib.positioning.position_hl_commander import PositionHlCommander
-from flask import Flask, jsonify, request
-from statemachine import StateMachine, State, exceptions
+from statemachine import StateMachine, State
 from statemachine.contrib.diagram import DotGraphMachine
-from werkzeug.routing import BaseConverter, ValidationError
 from cf_ops import CFOperationStrategy
 from cf_positioning import PositionEstimationStrategy
 
@@ -42,6 +41,11 @@ class StateMachineDrone(StateMachine):
         self._multiranger_loop_delay = 0.1
         self._rotate_yaw_deg = 90.0
         self._rotate_duration_s = 2.0
+        self._spiral_angle = 2.0 * math.pi
+        self._spiral_r0 = 0.5
+        self._spiral_rF = 0.5
+        self._spiral_duration_s = 8.0
+        self._spiral_clockwise = False
 
     # State Machine
     # The OSGi lifecycle states
@@ -77,6 +81,7 @@ class StateMachineDrone(StateMachine):
     begin_fly_trajectory = hovering.to(flying_trajectory)
     finish_fly_trajectory = flying_trajectory.to(hovering)
     start_rotating = hovering.to(hovering)
+    start_spiral = hovering.to(hovering)
     begin_multiranger_push = idle.to(multiranger_push)
     end_multiranger_push = multiranger_push.to(idle)
 
@@ -98,6 +103,58 @@ class StateMachineDrone(StateMachine):
         return {
             "yaw_deg": self._rotate_yaw_deg,
             "duration_s": self._rotate_duration_s
+        }
+
+    def set_spiral_params(
+            self,
+            angle: float = 2.0 * math.pi,
+            r0: float = 0.5,
+            rF: float = 0.5,
+            duration_s: float = 8.0,
+            clockwise: bool = False
+    ):
+        def finite_float(name, value):
+            if isinstance(value, bool):
+                raise ValueError(f"{name} must be a finite number")
+            try:
+                value = float(value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{name} must be a finite number") from exc
+            if not math.isfinite(value):
+                raise ValueError(f"{name} must be a finite number")
+            return value
+
+        angle = finite_float("angle", angle)
+        r0 = finite_float("r0", r0)
+        rF = finite_float("rF", rF)
+        duration_s = finite_float("duration_s", duration_s)
+
+        if angle == 0.0 or abs(angle) > 2.0 * math.pi:
+            raise ValueError("angle must be non-zero and within -2*pi..2*pi radians")
+        if r0 <= 0.0:
+            raise ValueError("r0 must be > 0")
+        if rF <= 0.0:
+            raise ValueError("rF must be > 0")
+        if duration_s <= 0.0:
+            raise ValueError("duration_s must be > 0")
+        if not isinstance(clockwise, bool):
+            raise ValueError("clockwise must be a boolean")
+
+        self._spiral_angle = angle
+        self._spiral_r0 = r0
+        self._spiral_rF = rF
+        self._spiral_duration_s = duration_s
+        self._spiral_clockwise = clockwise
+
+    def get_spiral_params(self):
+        return {
+            "angle": self._spiral_angle,
+            "r0": self._spiral_r0,
+            "rF": self._spiral_rF,
+            "duration_s": self._spiral_duration_s,
+            "clockwise": self._spiral_clockwise,
+            "ascent": 0.0,
+            "sideways": False,
         }
 
     def set_led_color(self, r: int, g: int, b: int, w: int = 0):
@@ -272,6 +329,15 @@ class StateMachineDrone(StateMachine):
             self.uavOpStrategyImpl.rotate_yaw_simple(
                 yaw_deg=params["yaw_deg"],
                 duration_s=params["duration_s"]
+            )
+        if event == "start_spiral":
+            params = self.get_spiral_params()
+            self.uavOpStrategyImpl.spiral_simple(
+                angle=params["angle"],
+                r0=params["r0"],
+                rF=params["rF"],
+                duration_s=params["duration_s"],
+                clockwise=params["clockwise"],
             )
         if event == "begin_multiranger_push":
             print("Multiranger Push will be started now.")

@@ -17,6 +17,7 @@ import asyncio
 import ast
 import json
 import logging
+import math
 import time
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
@@ -203,6 +204,46 @@ class CfPyCtrlApiClient:
             logger.error(f"An error occurred while starting yaw rotation: {str(e)}")
             return False
 
+    def start_spiral(
+            self,
+            angle: float = 2.0 * math.pi,
+            r0: float = 0.5,
+            rF: float = 0.5,
+            duration_s: float = 8.0,
+            clockwise: bool = False
+    ) -> bool:
+        try:
+            payload = {
+                "angle": angle,
+                "r0": r0,
+                "rF": rF,
+                "duration_s": duration_s,
+                "clockwise": clockwise,
+            }
+
+            response = requests.post(
+                f"{self.base_url}/start_spiral",
+                json=payload
+            )
+
+            if response.status_code == 200:
+                self.current_state = response.json().get("state")
+                logger.info(
+                    "Spiral command accepted "
+                    f"(angle={angle}, r0={r0}, rF={rF}, "
+                    f"duration_s={duration_s}, clockwise={clockwise}), "
+                    f"current state: {self.current_state}"
+                )
+                return True
+
+            logger.error(f"Failed to start spiral: {response.status_code}")
+            logger.error(response.text)
+            return False
+
+        except Exception as e:
+            logger.error(f"An error occurred while starting spiral: {str(e)}")
+            return False
+
     def navigate_to(self, x: float, y: float, z: float) -> bool:
         """Navigate to specified position
 
@@ -300,12 +341,15 @@ class CfPyCtrlApiClient:
 
         Args:
             sequence: Transition sequence, each element is a dictionary containing:
-                - action: Action to execute (activate_idle/begin_takeoff/begin_landing/navigate)
+                - action: Action to execute (activate_idle/begin_takeoff/begin_landing/navigate/
+                  start_rotating/start_spiral/fly_trajectory)
                 - wait_state: State to wait for
                 - timeout: Wait timeout (optional)
                 - wait_time: Optional additional wait time in this state
                 - x/y/z: Navigation target coordinates (only for navigate action)
                 - trajectory_file or payload: Trajectory input (only for fly_trajectory action)
+                - yaw_deg/duration_s: Rotation parameters (only for start_rotating)
+                - angle/r0/rF/duration_s/clockwise: Spiral parameters (only for start_spiral)
             batch_navigation: If True, send all navigation points at once. If False, send one point at a time.
 
         Returns:
@@ -340,6 +384,16 @@ class CfPyCtrlApiClient:
                 success = self.start_rotating(
                     yaw_deg=step.get("yaw_deg", 90.0),
                     duration_s=step.get("duration_s", 2.0)
+                )
+                if not success or not self.wait_for_state(wait_state, timeout):
+                    return False
+            elif action == "start_spiral":
+                success = self.start_spiral(
+                    angle=step.get("angle", 2.0 * math.pi),
+                    r0=step.get("r0", 0.5),
+                    rF=step.get("rF", 0.5),
+                    duration_s=step.get("duration_s", 8.0),
+                    clockwise=step.get("clockwise", False),
                 )
                 if not success or not self.wait_for_state(wait_state, timeout):
                     return False

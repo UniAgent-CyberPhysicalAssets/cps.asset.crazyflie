@@ -1,3 +1,5 @@
+import math
+
 from flask import Blueprint, jsonify, request, current_app
 from statemachine import exceptions
 from werkzeug.routing import BaseConverter, ValidationError
@@ -198,6 +200,44 @@ def start_rotating():
             "error": str(e),
             "state": drone.get_current_state()
         }), 400
+
+@drone_blueprint.route('/start_spiral', methods=['POST'])
+def start_spiral():
+    drone = current_app.config['DRONE']
+    data = request.get_json(silent=True)
+    if data is None:
+        data = {}
+
+    try:
+        if not isinstance(data, dict):
+            raise ValueError("Request body must be a JSON object")
+
+        drone.set_spiral_params(
+            angle=data.get("angle", 2.0 * math.pi),
+            r0=data.get("r0", 0.5),
+            rF=data.get("rF", 0.5),
+            duration_s=data.get("duration_s", 8.0),
+            clockwise=data.get("clockwise", False),
+        )
+        drone.start_spiral()
+        params = drone.get_spiral_params()
+
+        return jsonify({
+            "message": "Spiral command accepted",
+            "state": drone.get_current_state(),
+            "spiral": params,
+        })
+    except NotImplementedError as e:
+        return jsonify({
+            "error": str(e),
+            "state": drone.get_current_state(),
+        }), 501
+    except Exception as e:
+        return jsonify({
+            "error": str(e),
+            "state": drone.get_current_state(),
+        }), 400
+
 
 @drone_blueprint.route('/set_led_color', methods=['POST'])
 def set_led_color():
