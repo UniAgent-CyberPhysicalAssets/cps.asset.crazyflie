@@ -11,17 +11,6 @@ from cflib.crazyflie.mem import MemoryElement
 def activate_mellinger_controller(cf):
     cf.param.set_value('stabilizer.controller', '2')
 
-
-# # The trajectory to fly
-a = 0.25  # where the Beizer curve control point should be https://spencermortensen.com/articles/bezier-circle/
-h = 0.55  # [m] how high we should fly
-t = 2.0  # seconds per step, one circle has 4 steps
-
-
-# r1 = 0.2  # [m] the radius at which the first half of the drones are
-# r2 = np.sqrt(0.8)  # [m] the radius at which every second other drone is
-# # loops = 2  # how many loops we should fly
-
 def upload_trajectory(cf: Crazyflie, trajectory_id, trajectory):
     trajectory_mem = cf.mem.get_mems(MemoryElement.TYPE_TRAJ)[0]
 
@@ -53,7 +42,10 @@ def rotate_beizer_node(xl, yl, alpha):
     return x_rot, y_rot
 
 
-def create_circle_trajectory(alpha, r):
+# a: where the Beizer curve control point should be https://spencermortensen.com/articles/bezier-circle/
+# h: [m] how high we should fly
+# t: seconds per step, one circle has 4 steps
+def create_circle_trajectory(alpha, r, a = 0.25, h = 0.55, t = 2.0):
     x_start, y_start = rotate_beizer_node([r], [0.0], alpha)
     beizer_point_1_x, beizer_point_1_y = rotate_beizer_node([r, r * a, 0.0], [r * a, r, r], alpha)
     beizer_point_2_x, beizer_point_2_y = rotate_beizer_node([-r * a, -r, -r], [r, r * a, 0.0], alpha)
