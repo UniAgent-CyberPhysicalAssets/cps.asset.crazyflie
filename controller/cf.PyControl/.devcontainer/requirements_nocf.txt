@@ -1,13 +1,14 @@
 appdirs==1.4.4
 blinker==1.8.2
 click==8.1.7
+empy==3.3.4
 Flask==3.0.3
 freetype-py==2.4.0
 hsluv==5.0.4
 itsdangerous==2.2.0
 Jinja2==3.1.4
 kiwisolver==1.4.5
-libusb-package==1.0.26.1
+libusb-package==1.0.26.4
 MarkupSafe==2.1.5
 evdev==1.6.1
 pynput==1.8.2
@@ -19,7 +20,7 @@ pydot==2.0.0
 PyOpenGL==3.1.7
 pyparsing==3.1.2
 PyQt5==5.15.6
-PyQt5-sip==12.9.1
+PyQt5-sip==12.20.1
 PyQt6==6.7.1
 PyQt6-Qt6==6.7.2
 PyQt6_sip==13.8.0
@@ -32,6 +33,7 @@ pyzmq==26.4.0
 rich==14.0.0
 scipy==1.14.0
 setuptools==72.1.0
+transforms3d==0.4.2
 vispy==0.15.2
 waitress==3.0.0
 webencodings==0.5.1
