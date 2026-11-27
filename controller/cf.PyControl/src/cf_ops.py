@@ -154,10 +154,22 @@ class CFOperationStrategy(ABC):
     def stop_multiranger_push(self):
         pass
 
+    @abstractmethod
+    def initialize_led_deck(self):
+        pass
+
+    @abstractmethod
+    def set_led_color(self, r: int, g: int, b: int, w: int = 0):
+        pass
+
 class HlCommanderCFOperationImpl(CFOperationStrategy):
 
     def __init__(self, scf: SyncCrazyflie | None = None, debug: bool = False, console=None):
         super().__init__(scf, debug, console)
+        self._led_deck_initialized = False
+        self._led_deck_params = None
+        self._led_lock = threading.Lock()
+        self._led_log_config = None
 
     def requires_scf(self) -> bool:
         return True
@@ -300,6 +312,115 @@ class HlCommanderCFOperationImpl(CFOperationStrategy):
         self._current_yaw_rad = yaw_rad
 
         self.printDebug("finished:rotate_yaw_simple()")
+
+    @staticmethod
+    def _validate_led_channel(name: str, value: int) -> int:
+        try:
+            value = int(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must be an integer in the range 0..255") from exc
+        if not 0 <= value <= 255:
+            raise ValueError(f"{name} must be in the range 0..255")
+        return value
+
+    @staticmethod
+    def _pack_wrgb(w: int, r: int, g: int, b: int) -> int:
+        return (w << 24) | (r << 16) | (g << 8) | b
+
+    def initialize_led_deck(self):
+        if self._scf is None:
+            raise RuntimeError(
+                f"{self.__class__.__name__} requires a SyncCrazyflie instance"
+            )
+        cf = self.getSCF().cf
+
+        with self._led_lock:
+            if self._led_deck_initialized:
+                return dict(self._led_deck_params)
+
+            if str(cf.param.get_value('deck.bcColorLedBot')) == '1':
+                deck_params = {
+                    'orientation': 'bottom',
+                    'color': 'colorLedBot.wrgb8888',
+                    'brightness': 'colorLedBot.brightCorr',
+                    'throttle': 'colorLedBot.throttlePct',
+                    'temp': 'colorLedBot.deckTemp',
+                }
+                self.printDebug("Detected bottom-facing color LED deck")
+            elif str(cf.param.get_value('deck.bcColorLedTop')) == '1':
+                deck_params = {
+                    'orientation': 'top',
+                    'color': 'colorLedTop.wrgb8888',
+                    'brightness': 'colorLedTop.brightCorr',
+                    'throttle': 'colorLedTop.throttlePct',
+                    'temp': 'colorLedTop.deckTemp',
+                }
+                self.printDebug("Detected top-facing color LED deck")
+            else:
+                self._led_deck_initialized = False
+                self._led_deck_params = None
+                raise RuntimeError("No color LED deck detected")
+
+            def thermal_status_callback(timestamp, data, logconf):
+                throttle_pct = data[deck_params['throttle']]
+                if throttle_pct > 0:
+                    temp = data[deck_params['temp']]
+                    self.printDebug(
+                        f"Color LED thermal throttling active: "
+                        f"temp={temp} C, throttle={throttle_pct}%"
+                    )
+
+            try:
+                log_config = LogConfig(name='ColorLedThermalStatus', period_in_ms=100)
+                log_config.add_variable(deck_params['temp'], 'uint8_t')
+                log_config.add_variable(deck_params['throttle'], 'uint8_t')
+                log_config.data_received_cb.add_callback(thermal_status_callback)
+                cf.log.add_config(log_config)
+                log_config.start()
+                self._led_log_config = log_config
+            except Exception as exc:
+                self.printDebug(f"Color LED thermal monitoring unavailable: {exc}")
+
+            cf.param.set_value(deck_params['brightness'], 1)
+            time.sleep(0.1)
+
+            self._led_deck_params = deck_params
+            self._led_deck_initialized = True
+            return dict(deck_params)
+
+    def set_led_color(self, r: int, g: int, b: int, w: int = 0):
+        """Set the Color LED deck color without changing drone state."""
+        r = self._validate_led_channel('r', r)
+        g = self._validate_led_channel('g', g)
+        b = self._validate_led_channel('b', b)
+        w = self._validate_led_channel('w', w)
+
+        if not self._led_deck_initialized or self._led_deck_params is None:
+            raise RuntimeError(
+                "Color LED deck is not initialized. "
+                "Call initialize_led_deck() during service startup."
+            )
+
+        color_uint32 = self._pack_wrgb(w=w, r=r, g=g, b=b)
+        with self._led_lock:
+            self.getSCF().cf.param.set_value(
+                self._led_deck_params['color'],
+                color_uint32,
+            )
+
+        self.printDebug(
+            f"set_led_color(): R={r}, G={g}, B={b}, W={w}, "
+            f"value=0x{color_uint32:08X}"
+        )
+
+        return {
+            'r': r,
+            'g': g,
+            'b': b,
+            'w': w,
+            'value': color_uint32,
+            'deck': self._led_deck_params['orientation'],
+        }
 
     def multiranger_push_simple(
             self,
@@ -463,6 +584,16 @@ class DebugLoggingCFOperationImpl(CFOperationStrategy):
             f"Debug rotate yaw: yaw_deg={yaw_deg}, duration_s={duration_s}"
         )
         time.sleep(self.timeSleep)
+
+    def initialize_led_deck(self):
+        self.printDebug("Debug LED deck initialized")
+        return {"orientation": "debug"}
+
+    def set_led_color(self, r: int, g: int, b: int, w: int = 0):
+        self.printDebug(
+            f"Debug set_led_color: R={r}, G={g}, B={b}, W={w}"
+        )
+        return {"r": r, "g": g, "b": b, "w": w, "value": None, "deck": "debug"}
 
     def multiranger_push_simple(
             self,
@@ -703,6 +834,15 @@ class RosTopicCFOperationImpl(CFOperationStrategy, Node):
             time.sleep(0.05)
 
         return False
+
+    def initialize_led_deck(self):
+        self.printDebug("ROS Color LED support is not configured")
+        return {"orientation": "unsupported"}
+
+    def set_led_color(self, r: int, g: int, b: int, w: int = 0):
+        raise NotImplementedError(
+            "Color LED control is not implemented for --dscf mode"
+        )
 
     def multiranger_push_simple(
             self,

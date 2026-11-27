@@ -100,6 +100,12 @@ class StateMachineDrone(StateMachine):
             "duration_s": self._rotate_duration_s
         }
 
+    def set_led_color(self, r: int, g: int, b: int, w: int = 0):
+        if self.uavOpStrategyImpl is None:
+            raise RuntimeError("No CF Operation Strategy selected!")
+
+        return self.uavOpStrategyImpl.set_led_color(r=r, g=g, b=b, w=w)
+
     def set_multiranger_push_params(
             self,
             min_distance: float = 0.4,

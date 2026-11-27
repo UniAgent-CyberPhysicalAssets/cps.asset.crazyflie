@@ -251,7 +251,6 @@ def before_request_callback():
 
 # After each fully completed request: this is the final one: Here we send ACK that everything was OK. UAV OPERATION COMPLETED
 def after_request_callback(response):
-    # print("After request callback executed.")
     global drone
     drone.writeSMGraph()
     return response
@@ -599,6 +598,22 @@ def run_cflib_mode(args):
         setup_stabilizer_logging(scf)
 
         droneOpsImpl = HlCommanderCFOperationImpl(scf=scf, debug=DEBUG, console=console)
+
+        try:
+            led_deck = droneOpsImpl.initialize_led_deck()
+            console.print(
+                f"[{drone.get_current_state()}] Color LED deck initialized: "
+                f"{led_deck.get('orientation', 'unknown')}",
+                markup=False
+            )
+        except RuntimeError as exc:
+            # Color LED is optional
+            console.print(
+                f"[{drone.get_current_state()}] Color LED deck unavailable: {exc}",
+                style="yellow",
+                markup=False
+            )
+
         drone.set_uavOpsImpl(droneOpsImpl)
 
         console.print(

@@ -9,7 +9,9 @@ Endpoints*](#basic-operations).
 
 **Features**
 
-- Supported Actions: TakeOff, Landing, Navigate
+- Supported Flight Actions: TakeOff, Landing, Navigate
+- State-independent Color LED deck control via `POST /set_led_color` for compatible hardware
+  (RGBW channels; does not change the flight state)
 - Web-based, Terminal-based Crazyflie Controller:
     - Hardware control
     - sim_cf2 simulation mode
@@ -54,6 +56,9 @@ Endpoints*](#basic-operations).
     - curl -d {} http://127.0.0.1:5000/activate_idle && curl -d {} http://127.0.0.1:5000/begin_takeoff
     - curl -H "Content-Type: application/json" -d '{"yaw_deg": 90.0, "duration_s": 3.0}' http://127.0.0.1:5000/start_rotating
     - curl -d {} http://127.0.0.1:5000/begin_landing
+- **Color LED Deck** _(requires compatible Color LED hardware)_
+    - Set RGBW channels (example: pink/magenta): `curl -X POST "http://127.0.0.1:5000/set_led_color" -H "Content-Type: application/json" -d '{"r":255,"g":0,"b":100,"w":0}'`
+    - Turn off all channels: `curl -X POST "http://127.0.0.1:5000/set_led_color" -H "Content-Type: application/json" -d '{"r":0,"g":0,"b":0,"w":0}'`
 - **Simulation Mode** _(requires running Simulator)_
     - ds-crazflie:
         - ./cfpyctrl.sh --dscf --cf-prefix /cf0 --wsendpoint
@@ -158,7 +163,7 @@ It is general enough to be used in different use cases and applications.
 
 **Before You Start**
 
-When running **cf.PyControl** for the first time or after a long time, it is recommended to verify that your Crazyflie setup
+When running *cf.PyControl* for the first time or after a long time, it is recommended to verify that your Crazyflie setup
 is working correctly:
 
 - Connect the Crazyradio PA 2.0 to a USB port on your computer.
@@ -434,6 +439,63 @@ Notes:
 - Rotation is only allowed from `HOVERING`.
 - Positive `yaw_deg` rotates in the positive yaw direction.
 - Avoid sending overlapping rotation commands. Wait until the configured `duration_s` has completed before sending another rotation command.
+
+
+### Color LED Deck Control
+
+The Color LED endpoint controls a compatible Bitcraze Color LED deck directly through the Crazyflie parameter interface. It is independent of the flight state machine: changing the LED color does **not** create a state transition and does not require an activation, takeoff, or landing command. It changes LED output only; it is not a flight-control operation.
+When the cflib connection is established, `cf.PyControl` attempts to detect the Color LED deck during service startup.
+
+#### Endpoint
+
+`POST /set_led_color`
+
+Send a JSON object with at least one of the `r`, `g`, `b`, or `w` channels. Each channel is a whole-number intensity from `0` to `255`:
+
+| Field | Meaning | Accepted range | Default when omitted |
+|---|---|---:|---:|
+| `r` | Red intensity | `0`–`255` | `0` |
+| `g` | Green intensity | `0`–`255` | `0` |
+| `b` | Blue intensity | `0`–`255` | `0` |
+| `w` | White intensity | `0`–`255` | `0` |
+
+For example, the following request sets a pink/magenta-like color:
+
+```shell
+curl -X POST "http://127.0.0.1:5000/set_led_color" \
+  -H "Content-Type: application/json" \
+  -d '{"r":255,"g":0,"b":100,"w":0}'
+
+# Turn off all channels
+curl -X POST "http://127.0.0.1:5000/set_led_color" \
+  -H "Content-Type: application/json" \
+  -d '{"r":0,"g":0,"b":0,"w":0}'
+```
+
+#### Response
+
+```json
+{
+  "message": "LED color set",
+  "led_color": {
+    "r": 255,
+    "g": 0,
+    "b": 100,
+    "w": 0,
+    "value": 16711780,
+    "deck": "bottom"
+  },
+  "state": "hovering"
+}
+```
+
+HTTP status codes:
+
+| Status | Meaning |
+|---|---|
+| `200 OK` | The color parameter was written successfully. |
+| `400 Bad Request` | The JSON body/channel values are invalid, or the Color LED deck was not initialized. |
+| `501 Not Implemented` | The selected backend does not implement LED control; this currently applies to `--dscf` mode. |
 
 
 ### Multiranger Push

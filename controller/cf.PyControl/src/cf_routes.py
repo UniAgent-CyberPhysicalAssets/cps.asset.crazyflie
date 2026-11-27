@@ -199,6 +199,51 @@ def start_rotating():
             "state": drone.get_current_state()
         }), 400
 
+@drone_blueprint.route('/set_led_color', methods=['POST'])
+def set_led_color():
+    drone = current_app.config['DRONE']
+    data = request.get_json(silent=True) or {}
+
+    try:
+        if not isinstance(data, dict) or not data:
+            raise ValueError("Request body must include at least one color channel")
+        if not ({"r", "g", "b", "w"} & set(data.keys())):
+            raise ValueError("Request body must include at least one of r, g, b, w")
+
+        channels = {
+            "r": data.get("r", 0),
+            "g": data.get("g", 0),
+            "b": data.get("b", 0),
+            "w": data.get("w", 0),
+        }
+
+        for name, value in channels.items():
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"{name} must be an integer in the range 0..255")
+            if isinstance(value, float) and not value.is_integer():
+                raise ValueError(f"{name} must be an integer in the range 0..255")
+            channels[name] = int(value)
+            if not 0 <= channels[name] <= 255:
+                raise ValueError(f"{name} must be in the range 0..255")
+
+        led = drone.set_led_color(**channels)
+        return jsonify({
+            "message": "LED color set",
+            "led_color": led,
+            "state": drone.get_current_state(),
+        })
+    except NotImplementedError as e:
+        return jsonify({
+            "error": str(e),
+            "state": drone.get_current_state(),
+        }), 501
+    except Exception as e:
+        return jsonify({
+            "error": str(e),
+            "state": drone.get_current_state(),
+        }), 400
+
+
 @drone_blueprint.route('/begin_multiranger_push', methods=['POST'])
 def begin_multiranger_push():
     drone = current_app.config['DRONE']
