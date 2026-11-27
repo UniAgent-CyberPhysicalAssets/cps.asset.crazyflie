@@ -1,0 +1,264 @@
+<!doctype html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>Multiranger Grid</title>
+    <style>
+        html, body {
+            margin: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            font-family: Arial, sans-serif;
+            background: #111;
+        }
+
+        #toolbar {
+            position: fixed;
+            top: 10px;
+            left: 10px;
+            z-index: 5;
+            background: rgba(255, 255, 255, 0.92);
+            padding: 10px;
+            border-radius: 6px;
+            font-size: 14px;
+        }
+
+        #grid {
+            display: block;
+            width: 100vw;
+            height: 100vh;
+            background: white;
+        }
+
+        input {
+            width: 80px;
+        }
+
+        button {
+            margin-left: 6px;
+        }
+    </style>
+</head>
+<body>
+<div id="toolbar">
+    <div>
+        <b>Multiranger Grid</b>
+    </div>
+    <div>
+        meters / pixel:
+        <input id="pixelScale" type="number" step="0.001" min="0.001" value="0.01">
+        <button onclick="applyConfig()">Apply</button>
+        <button onclick="clearGrid()">Clear</button>
+    </div>
+    <div>
+        <label>
+            <input id="keepForever" type="checkbox">
+            keep forever
+        </label>
+    </div>
+    <div>
+        fade after:
+        <input id="fadeSeconds" type="number" step="0.5" min="0.5" value="5.0">
+        seconds
+    </div>
+    <div>Ctrl + mouse wheel: zoom</div>
+    <div id="ranges">ranges: -</div>
+</div>
+
+<canvas id="grid"></canvas>
+
+<script>
+    let drone = {x: 0, y: 0, z: 0};
+    const canvas = document.getElementById("grid");
+    const ctx = canvas.getContext("2d");
+    const pixelScaleInput = document.getElementById("pixelScale");
+    const fadeSecondsInput = document.getElementById("fadeSeconds");
+    const keepForeverInput = document.getElementById("keepForever");
+    const rangesEl = document.getElementById("ranges");
+
+    let obstacles = [];
+    let zoom = 6;
+    let pixelScaleM = 0.01;
+    let fadeSeconds = 5.0;
+
+    keepForeverInput.addEventListener("change", () => {
+        fadeSecondsInput.disabled = keepForeverInput.checked;
+        draw();
+    });
+
+    function resize() {
+        canvas.width = window.innerWidth;
+        canvas.height = window.innerHeight;
+        draw();
+    }
+
+    window.addEventListener("resize", resize);
+
+    window.addEventListener("wheel", (event) => {
+        if (!event.ctrlKey) return;
+
+        event.preventDefault();
+
+        if (event.deltaY < 0) {
+            zoom = Math.min(80, zoom + 1);
+        } else {
+            zoom = Math.max(1, zoom - 1);
+        }
+
+        draw();
+    }, {passive: false});
+
+    function cellToScreen(x, y) {
+        const cx = canvas.width / 2;
+        const cy = canvas.height / 2;
+
+        return {
+            sx: Math.round(cx + x * zoom),
+            sy: Math.round(cy - y * zoom)
+        };
+    }
+
+    function drawGrid() {
+        ctx.fillStyle = "white";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        ctx.strokeStyle = "#eeeeee";
+        ctx.lineWidth = 1;
+
+        const cx = canvas.width / 2;
+        const cy = canvas.height / 2;
+
+        for (let x = cx % zoom; x < canvas.width; x += zoom) {
+            ctx.beginPath();
+            ctx.moveTo(x, 0);
+            ctx.lineTo(x, canvas.height);
+            ctx.stroke();
+        }
+
+        for (let y = cy % zoom; y < canvas.height; y += zoom) {
+            ctx.beginPath();
+            ctx.moveTo(0, y);
+            ctx.lineTo(canvas.width, y);
+            ctx.stroke();
+        }
+
+        ctx.strokeStyle = "#999";
+        ctx.beginPath();
+        ctx.moveTo(cx, 0);
+        ctx.lineTo(cx, canvas.height);
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(0, cy);
+        ctx.lineTo(canvas.width, cy);
+        ctx.stroke();
+    }
+
+    function draw() {
+        drawGrid();
+
+        const now = Date.now() / 1000.0;
+        fadeSeconds = Number(fadeSecondsInput.value) || 5.0;
+        const keepForever = keepForeverInput.checked;
+
+        for (const p of obstacles) {
+            let fill = "black";
+
+            if (!keepForever) {
+                const age = now - p.last_seen;
+
+                if (age > fadeSeconds) {
+                    continue;
+                }
+
+                const alpha = Math.max(0.0, 1.0 - age / fadeSeconds);
+                const v = Math.round(255 * (1.0 - alpha));
+                fill = `rgb(${v}, ${v}, ${v})`;
+            }
+
+            ctx.fillStyle = fill;
+
+            const s = cellToScreen(p.x, p.y);
+            ctx.fillRect(
+                s.sx - zoom / 2,
+                s.sy - zoom / 2,
+                Math.max(1, zoom),
+                Math.max(1, zoom)
+            );
+        }
+
+        const d = cellToScreen(drone.x, drone.y);
+        ctx.fillStyle = "#0066ff";
+        ctx.fillRect(
+            d.sx - zoom / 2,
+            d.sy - zoom / 2,
+            Math.max(3, zoom),
+            Math.max(3, zoom)
+        );
+    }
+
+    async function loadGrid() {
+        const res = await fetch("/api/grid");
+        const data = await res.json();
+
+        drone = data.drone || {x: 0, y: 0, z: 0};
+        obstacles = data.obstacles || [];
+        pixelScaleM = data.pixel_scale_m || pixelScaleM;
+        if (document.activeElement !== pixelScaleInput) {
+            pixelScaleInput.value = pixelScaleM;
+        }
+
+        const r = data.ranges || {};
+        rangesEl.textContent =
+            `pos=(${drone.x}, ${drone.y}) cells | ` +
+            `front=${fmt(r.front)} back=${fmt(r.back)} left=${fmt(r.left)} right=${fmt(r.right)} up=${fmt(r.up)}`;
+
+        draw();
+    }
+
+    function fmt(v) {
+        if (v === null || v === undefined) return "None";
+        return Number(v).toFixed(3) + "m";
+    }
+
+    async function applyConfig() {
+        const value = Number(pixelScaleInput.value);
+
+        if (!Number.isFinite(value) || value <= 0) {
+            alert("meters / pixel must be > 0");
+            return;
+        }
+
+        const res = await fetch("/api/config", {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({pixel_scale_m: value})
+        });
+
+        if (!res.ok) {
+            const text = await res.text();
+            alert("Failed to apply config: " + text);
+            return;
+        }
+
+        const data = await res.json();
+        pixelScaleM = data.pixel_scale_m;
+        pixelScaleInput.value = pixelScaleM;
+
+        obstacles = [];
+        await loadGrid();
+        draw();
+    }
+
+
+    async function clearGrid() {
+        await fetch("/api/clear", {method: "POST"});
+        await loadGrid();
+    }
+
+    resize();
+    setInterval(loadGrid, 100);
+</script>
+</body>
+</html>
