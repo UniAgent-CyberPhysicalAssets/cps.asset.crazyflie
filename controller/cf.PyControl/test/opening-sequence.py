@@ -22,11 +22,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Optional, Tuple
 
-CLIENT_DIR = Path(__file__).resolve().parents[1]
-if str(CLIENT_DIR) not in sys.path:
-    sys.path.insert(0, str(CLIENT_DIR))
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+CLIENT_SRC = PROJECT_ROOT / "src"
 
-from cf_pyctrl_client import CfPyCtrlApiClient  # noqa: E402
+if str(CLIENT_SRC) not in sys.path:
+    sys.path.insert(0, str(CLIENT_SRC))
+
+from cf_client import CfPyCtrlApiClient
 
 logging.basicConfig(
     level=logging.INFO,
@@ -36,7 +38,7 @@ logger = logging.getLogger(__name__)
 
 # ---- Flight configuration -------------------------------------------------
 DRONE1_BASE_URL = "http://127.0.0.1:5000"
-DRONE2_BASE_URL = "http://127.0.0.1:5002"
+DRONE2_BASE_URL = "http://127.0.0.1:5001"
 WEBSOCKET_HOST = "127.0.0.1"
 DRONE1_WEBSOCKET_PORT = 8765
 DRONE2_WEBSOCKET_PORT = 8766

@@ -46,6 +46,11 @@ class StateMachineDrone(StateMachine):
         self._spiral_rF = 0.5
         self._spiral_duration_s = 8.0
         self._spiral_clockwise = False
+        self._follow_setpoints = None
+        self._follow_setpoints_return_state = None
+        self._follow_setpoints_takeoff_height = None
+        self._follow_setpoints_velocity = None
+        self._follow_setpoints_error = None
 
     # State Machine
     # The OSGi lifecycle states
@@ -61,6 +66,7 @@ class StateMachineDrone(StateMachine):
     hovering = State('HOVERING')
     flying = State('FLYING')
     flying_trajectory = State('FLYING_TRAJECTORY')
+    follow_setpoints = State('FOLLOW_SETPOINTS')
     multiranger_push = State('MULTIRANGER_PUSH')
     landed = State('LANDING')
     shutdown = State('SHUTDOWN')
@@ -80,6 +86,9 @@ class StateMachineDrone(StateMachine):
     begin_nav_goal_sequence = hovering.to(flying)
     begin_fly_trajectory = hovering.to(flying_trajectory)
     finish_fly_trajectory = flying_trajectory.to(hovering)
+    begin_follow_setpoints = idle.to(follow_setpoints) | hovering.to(follow_setpoints)
+    finish_follow_setpoints_to_idle = follow_setpoints.to(idle)
+    finish_follow_setpoints_to_hovering = follow_setpoints.to(hovering)
     start_rotating = hovering.to(hovering)
     start_spiral = hovering.to(hovering)
     begin_multiranger_push = idle.to(multiranger_push)
@@ -279,6 +288,172 @@ class StateMachineDrone(StateMachine):
     def get_loops(self):
         return self._loops
 
+    def set_follow_setpoints(
+            self,
+            setpoints,
+            takeoff_height: Optional[float] = None,
+            velocity: Optional[float] = None,
+    ):
+        """Store absolute (x, y, z, yaw_degrees) waypoints for execution.
+
+        From IDLE, the state machine wraps the path in takeoff and landing.
+        From HOVERING, it follows the path without initiating takeoff/landing.
+        """
+        state = self.get_current_state()
+        if state not in {"idle", "hovering"}:
+            raise ValueError(
+                "FOLLOW_SETPOINTS can only start from idle or hovering; "
+                f"current state is {state!r}"
+            )
+        if not isinstance(setpoints, (list, tuple)) or not setpoints:
+            raise ValueError("setpoints must be a non-empty list")
+
+        normalized = []
+        for index, point in enumerate(setpoints):
+            if not isinstance(point, (list, tuple)) or len(point) != 4:
+                raise ValueError(
+                    f"setpoints[{index}] must contain exactly [x, y, z, yaw_degrees]"
+                )
+            values = []
+            for axis, value in zip(("x", "y", "z", "yaw_degrees"), point):
+                if isinstance(value, bool):
+                    raise ValueError(f"setpoints[{index}].{axis} must be finite numeric")
+                try:
+                    number = float(value)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"setpoints[{index}].{axis} must be finite numeric"
+                    ) from exc
+                if not math.isfinite(number):
+                    raise ValueError(f"setpoints[{index}].{axis} must be finite numeric")
+                values.append(number)
+            normalized.append(tuple(values))
+
+        def _optional_positive(name, value):
+            if value is None:
+                return None
+            if isinstance(value, bool):
+                raise ValueError(f"{name} must be a finite number > 0")
+            try:
+                number = float(value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{name} must be a finite number > 0") from exc
+            if not math.isfinite(number) or number <= 0.0:
+                raise ValueError(f"{name} must be a finite number > 0")
+            return number
+
+        validated_takeoff_height = _optional_positive("takeoff_height", takeoff_height)
+        validated_velocity = _optional_positive("velocity", velocity)
+        self._follow_setpoints = normalized
+        self._follow_setpoints_return_state = state
+        self._follow_setpoints_takeoff_height = validated_takeoff_height
+        self._follow_setpoints_velocity = validated_velocity
+        self._follow_setpoints_error = None
+
+    def get_follow_setpoints(self):
+        return self._follow_setpoints
+
+    def get_follow_setpoints_params(self):
+        return {
+            "return_state": self._follow_setpoints_return_state,
+            "takeoff_height": self._follow_setpoints_takeoff_height,
+            "velocity": self._follow_setpoints_velocity,
+            "error": self._follow_setpoints_error,
+            "setpoint_count": len(self._follow_setpoints or []),
+        }
+
+    def _execute_follow_setpoints(self):
+        """Execute a setpoint path and always leave FOLLOW_SETPOINTS on failure.
+
+        This method runs from ``after_transition``.  Do not re-raise an
+        operation exception here: raising out of a state-machine callback can
+        interrupt the enclosing transition after a nested recovery transition
+        has already run.  The original error is retained in
+        ``_follow_setpoints_error`` and the HTTP route reports it after this
+        callback returns.
+        """
+        return_state = self._follow_setpoints_return_state
+
+        try:
+            if self.uavOpStrategyImpl is None:
+                raise RuntimeError("No CF Operation Strategy selected!")
+            if not self._follow_setpoints:
+                raise RuntimeError("Setpoints were not configured before FOLLOW_SETPOINTS")
+
+            if return_state == "idle":
+                self.printDebug("FOLLOW_SETPOINTS: starting from IDLE; taking off")
+                self.uavOpStrategyImpl.take_off_simple(
+                    height=self._follow_setpoints_takeoff_height,
+                    velocity=None,
+                )
+
+            self.uavOpStrategyImpl.follow_setpoints_simple(
+                self._follow_setpoints,
+                velocity=self._follow_setpoints_velocity,
+            )
+
+            if return_state == "idle":
+                self.printDebug("FOLLOW_SETPOINTS: path complete; landing")
+                self.uavOpStrategyImpl.landing_simple()
+                self.finish_follow_setpoints_to_idle()
+            else:
+                self.finish_follow_setpoints_to_hovering()
+            return
+
+        except Exception as exc:
+            self._follow_setpoints_error = str(exc)
+            self.printDebug(f"FOLLOW_SETPOINTS failed: {exc}")
+
+        # A transition callback can raise after the state change has already
+        # committed.  In that case, keep the state that was successfully set
+        # and avoid repeating takeoff/landing operations.
+        if self.get_current_state() != "follow_setpoints":
+            return
+
+        # If the flight began from the ground, attempt to land before restoring
+        # IDLE.  A failed landing must not be represented as IDLE; instead use
+        # HOVERING as the recoverable control state so the caller can issue a
+        # landing command or other recovery action.  For a path that began while
+        # hovering, restore HOVERING directly and leave the aircraft airborne.
+        landed_safely = False
+        if return_state == "idle" and self.uavOpStrategyImpl is not None:
+            try:
+                self.uavOpStrategyImpl.landing_simple()
+                landed_safely = True
+                self.printDebug("FOLLOW_SETPOINTS recovery landing completed")
+            except Exception as landing_exc:
+                detail = f"recovery landing failed: {landing_exc}"
+                self._follow_setpoints_error = f"{self._follow_setpoints_error}; {detail}"
+                self.printDebug(f"FOLLOW_SETPOINTS {detail}; restoring HOVERING for recovery access")
+
+        target_state = "idle" if landed_safely else "hovering"
+        transition = (
+            self.finish_follow_setpoints_to_idle
+            if target_state == "idle"
+            else self.finish_follow_setpoints_to_hovering
+        )
+        try:
+            if self.get_current_state() == "follow_setpoints":
+                transition()
+        except Exception as transition_exc:
+            # Some state-machine callbacks (for example graph rendering) may
+            # fail after the state itself has changed.  Inspect the actual
+            # state before trying the alternate recovery transition.
+            self.printDebug(f"FOLLOW_SETPOINTS state recovery transition failed: {transition_exc}")
+
+        if self.get_current_state() == "follow_setpoints":
+            # Last-resort state exit: prefer an accessible HOVERING state over
+            # leaving all ordinary controls blocked in FOLLOW_SETPOINTS.
+            try:
+                self.finish_follow_setpoints_to_hovering()
+            except Exception as transition_exc:
+                self.printDebug(f"FOLLOW_SETPOINTS fallback to HOVERING failed: {transition_exc}")
+
+        if self.get_current_state() == "follow_setpoints":
+            detail = "state recovery failed; FOLLOW_SETPOINTS remains active"
+            self._follow_setpoints_error = f"{self._follow_setpoints_error}; {detail}"
+            self.printDebug(f"FOLLOW_SETPOINTS {detail}")
+
     # Conditional methods for transitions (if needed)
     def dependencies_resolved(self):
         return True
@@ -369,6 +544,8 @@ class StateMachineDrone(StateMachine):
 
     def after_transition(self, event, state):
         self.printDebug(f"AT: After '{event}' at state '{state.id}'.")
+        if state == self.follow_setpoints and event == "begin_follow_setpoints":
+            self._execute_follow_setpoints()
         if state == self.flying and (event == "next_nav_goal" or event == "begin_nav_goal_sequence"):
             if len(self.targetPointsQueue) != 0:
                 self.printDebug(f"\tNext Nav-Goal Count: {len(self.targetPointsQueue)}")

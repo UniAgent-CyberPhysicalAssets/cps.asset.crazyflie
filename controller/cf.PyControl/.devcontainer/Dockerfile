@@ -33,12 +33,15 @@ WORKDIR /home/$USERNAME/dev_ws/libs
 RUN apt-get install -y \
     python3-virtualenv python3-venv python3-pip python3-pyqt5 libxcb-xinerama0 libxcb-cursor0
 COPY ./src /home/$USERNAME/dev_ws/libs/crazyflie-controller/src
+COPY ./plugin /home/$USERNAME/dev_ws/libs/crazyflie-controller/plugin
+COPY ./test /home/$USERNAME/dev_ws/libs/crazyflie-controller/test
 COPY ./bin /home/$USERNAME/dev_ws/libs/crazyflie-controller/bin
 COPY ./examples/lps/set_positions.py /home/$USERNAME/dev_ws/libs/crazyflie-controller/examples/lps/set_positions.py
 COPY requirements.txt /home/$USERNAME/dev_ws/libs/crazyflie-controller
 RUN chmod +x /home/$USERNAME/dev_ws/libs/crazyflie-controller/bin/cfpyctrl.sh
 RUN cd /home/$USERNAME/dev_ws/libs/crazyflie-controller && \
-    pip3 install -r requirements.txt
+    pip3 install -r requirements.txt && \
+    pip3 install opencv-python
 
 # ds-crazyflie support
 RUN apt update && apt install -y \

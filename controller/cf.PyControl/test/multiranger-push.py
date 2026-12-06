@@ -19,11 +19,13 @@ import time
 import sys
 from pathlib import Path
 
-CLIENT_DIR = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+CLIENT_SRC = PROJECT_ROOT / "src"
 
-if str(CLIENT_DIR) not in sys.path:
-    sys.path.insert(0, str(CLIENT_DIR))
-import cf_pyctrl_client as asm
+if str(CLIENT_SRC) not in sys.path:
+    sys.path.insert(0, str(CLIENT_SRC))
+
+from cf_client import CfPyCtrlApiClient
 
 
 logging.basicConfig(
@@ -40,7 +42,7 @@ MULTIRANGER_MIN_DISTANCE = 0.3
 MULTIRANGER_VELOCITY = 0.3
 MULTIRANGER_LOOP_DELAY = 0.1
 
-def multiranger_push_sequence(drone: asm.CfPyCtrlApiClient, name: str) -> bool:
+def multiranger_push_sequence(drone: CfPyCtrlApiClient, name: str) -> bool:
     logger.info(f"[{name}] activating idle")
 
     if not drone.activate_idle():
@@ -81,7 +83,7 @@ def multiranger_push_sequence(drone: asm.CfPyCtrlApiClient, name: str) -> bool:
     logger.info(f"[{name}] multiranger push test completed")
     return True
 
-def run_on_drone(name: str, drone: asm.CfPyCtrlApiClient):
+def run_on_drone(name: str, drone: CfPyCtrlApiClient):
     try:
         success = multiranger_push_sequence(drone, name)
 
@@ -94,8 +96,8 @@ def run_on_drone(name: str, drone: asm.CfPyCtrlApiClient):
         logger.error(f"[{name}] unexpected error: {e}")
 
 def control_multiple_drones():
-    drone1 = asm.CfPyCtrlApiClient(base_url="http://127.0.0.1:5000")
-    drone2 = asm.CfPyCtrlApiClient(base_url="http://127.0.0.1:5001")
+    drone1 = CfPyCtrlApiClient(base_url="http://127.0.0.1:5000")
+    drone2 = CfPyCtrlApiClient(base_url="http://127.0.0.1:5001")
 
     thread1 = threading.Thread(
         target=run_on_drone,

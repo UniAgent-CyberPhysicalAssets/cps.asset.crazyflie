@@ -9,7 +9,8 @@ Endpoints*](#basic-operations).
 
 **Features**
 
-- Supported Flight Operations: TakeOff, Landing, Navigate, Spiral / Circular Movement
+- Supported Flight Operations: TakeOff, Landing, Navigate, Follow Setpoints, Fly Trajectories,
+  Spiral / Circular Movement
 - State-independent Color LED deck control via `POST /set_led_color` for compatible hardware
   (RGBW channels; does not change the flight state)
 - Web-based, Terminal-based Crazyflie Controller:
@@ -215,7 +216,7 @@ Initiates the takeoff sequence for the Crazyflie.
 The controller will command the Crazyflie to ascend to its default takeoff altitude and stabilize in hover mode before
 awaiting further mission commands.
 
-- DEFAULT_HEIGHT = 0.55 m
+- DEFAULT_HEIGHT = 0.50 m
 - DEFAULT_VELOCITY = 0.3 m/s
 - Modify Parameter: [`src/cf_ops.py`](src/cf_ops.py)
 
@@ -250,6 +251,62 @@ Ensure you have enough space.
 > You can use either the `kalmanEstimate` or `stateEstimate` to obtain the position.
 > Accuracy depends on the positioning system in use (both LPS and Flow deck support this).
 > This can be changed in `cf-service.py` by changing the global variable `POSITION_ESTIMATE_FILTER`.
+
+### Follow Setpoints
+
+The `FOLLOW_SETPOINTS` operation executes a sequence of absolute `(x, y, z, yaw)` setpoints. Position coordinates are in metres and yaw is in degrees. 
+Both endpoints work only while the state machine is in `IDLE` or `HOVERING`, and the position estimator must be ready.
+
+#### Follow an explicit setpoint path
+
+`POST /follow-setpoints` accepts a non-empty `setpoints` array. Each entry must contain four numbers: `[x, y, z, yaw_degrees]`. 
+When started from `IDLE`, the state machine performs takeoff, follows the path, and lands. When started from `HOVERING`, it follows the path without initiating takeoff or landing.
+
+```shell
+# Example from IDLE: follow a square path at z = 0.55 m.
+curl -X POST "http://127.0.0.1:5000/activate_idle" \
+  -H "Content-Type: application/json" \
+  -d '{}' && \
+curl -X POST "http://127.0.0.1:5000/follow-setpoints" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "setpoints": [
+      [0.2, 0.0, 0.55, 0.0],
+      [0.2, 0.2, 0.55, 0.0],
+      [0.0, 0.2, 0.55, 0.0],
+      [0.0, 0.0, 0.55, 0.0]
+    ],
+    "takeoff_height": 0.55,
+    "velocity": 0.2
+  }'
+```
+
+`takeoff_height` and `velocity` are optional positive values; `takeoff_height` is used when starting from `IDLE`, and `velocity` is the setpoint-following speed in m/s. The coordinates are absolute in the configured control frame, not offsets from the drone's current position.
+
+#### Follow a generated pattern
+
+`POST /follow-pattern` builds pattern waypoints with the trajectory setpoint builder and then executes them through `FOLLOW_SETPOINTS`. 
+If `space` or `space_yaml` is omitted, the current estimated pose is used as the pattern centre. 
+In the example below, the builder generates a five-vertex polygon of radius `0.4` m at altitude `0.55` m.
+
+```shell
+curl -X POST "http://127.0.0.1:5000/follow-pattern" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "pattern": "xy_polygon",
+    "parameters": {
+      "radius": 0.4,
+      "altitude": 0.55,
+      "n_vertices": 5,
+      "yaw": 0.0
+    },
+    "velocity": 0.2
+  }'
+```
+
+Supported pattern names include `hover`, `hover_fw`, `square`, `square_fw`, `octagon`, `triangle`, `xy_polygon`, `hourglass`, `random`, and `scan`. `parameters` accepts pattern-specific overrides such as `radius`, `side_length`, `altitude`, `yaw`, `n_vertices`, `spacing`, and `count`. For a fixed coordinate frame, pass an inline `space` object with `home` and `range`, or use a server-local `space_yaml` path. When starting from `IDLE`, the route manages takeoff and landing; from `HOVERING`, the path runs without either operation.
+
+> **Flight safety:** Verify the coordinate frame, estimated position, altitude, and available flight area before running these examples on a physical drone.
 
 ### Fly Trajectories
 
@@ -837,6 +894,15 @@ Some output will be also visible in the terminal where cf.PyControl is running.
 
 Therefore, the controller must be started with the `--wsendpoint --wsport 8765` flag.
 The last argument is the port of the WebSocket endpoint, which can be changed.
+
+#### Show Current State
+
+Inside the Docker container run:
+
+```shell
+$ cd /home/user/dev_ws/libs/crazyflie-controller/src/webview/img
+$ python3 -c "import cv2; cv2.imshow('uav1.png', cv2.imread('uav1.png')); cv2.waitKey(0); cv2.destroyAllWindows()"
+```
 
 #### Live State Update via WebView
 

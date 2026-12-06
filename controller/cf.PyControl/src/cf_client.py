@@ -162,6 +162,114 @@ class CfPyCtrlApiClient:
             logger.error(f"An error occurred while executing trajectory: {str(e)}")
             return False
 
+    def follow_setpoints(
+            self,
+            setpoints: List[List[float]] | List[Tuple[float, float, float, float]],
+            *,
+            takeoff_height: Optional[float] = None,
+            velocity: Optional[float] = None,
+    ) -> bool:
+        """Follow absolute ``[x, y, z, yaw_degrees]`` setpoints via the REST API.
+
+        The request blocks until the synchronous state-machine operation has
+        processed the path. Starting from ``idle`` performs takeoff and landing;
+        starting from ``hovering`` follows the path without those lifecycle steps.
+        """
+        try:
+            if not isinstance(setpoints, (list, tuple)) or not setpoints:
+                raise ValueError("setpoints must be a non-empty list")
+            payload: Dict[str, Any] = {"setpoints": setpoints}
+            if takeoff_height is not None:
+                payload["takeoff_height"] = takeoff_height
+            if velocity is not None:
+                payload["velocity"] = velocity
+            response = requests.post(
+                f"{self.base_url}/follow-setpoints",
+                json=payload,
+                headers={"Content-Type": "application/json"},
+            )
+            if response.status_code == 200:
+                data = response.json()
+                self.current_state = data.get("state")
+                logger.info(
+                    "Setpoint path completed (%s setpoints), source_state=%s, state=%s",
+                    data.get("setpoint_count", len(setpoints)),
+                    data.get("source_state"), self.current_state,
+                )
+                return True
+            logger.error("Failed to follow setpoints: %s", response.status_code)
+            logger.error(response.text)
+            try:
+                self.current_state = response.json().get("state", self.current_state)
+            except Exception:
+                pass
+            return False
+        except Exception as exc:
+            logger.error("An error occurred while following setpoints: %s", exc)
+            return False
+
+    def follow_pattern(
+            self,
+            pattern: str,
+            *,
+            parameters: Optional[Dict[str, Any]] = None,
+            space: Optional[Dict[str, Any]] = None,
+            space_yaml: Optional[str] = None,
+            takeoff_height: Optional[float] = None,
+            velocity: Optional[float] = None,
+            random_seed: Optional[int] = None,
+    ) -> bool:
+        """Request a named pattern (triangle, hourglass, xy_polygon, octagon, etc.).
+
+        ``space`` uses ``home`` and ``range`` mappings. ``space_yaml`` is a
+        server-local YAML file path constrained by the service's configured
+        trajectory space directory. If neither is provided, the server centers
+        the pattern at the current estimated pose.
+        """
+        try:
+            if not isinstance(pattern, str) or not pattern.strip():
+                raise ValueError("pattern must be a non-empty string")
+            if space is not None and space_yaml is not None:
+                raise ValueError("Provide either space or space_yaml, not both")
+            payload: Dict[str, Any] = {
+                "pattern": pattern,
+                "parameters": parameters or {},
+            }
+            if space is not None:
+                payload["space"] = space
+            if space_yaml is not None:
+                payload["space_yaml"] = space_yaml
+            if takeoff_height is not None:
+                payload["takeoff_height"] = takeoff_height
+            if velocity is not None:
+                payload["velocity"] = velocity
+            if random_seed is not None:
+                payload["random_seed"] = random_seed
+            response = requests.post(
+                f"{self.base_url}/follow-pattern",
+                json=payload,
+                headers={"Content-Type": "application/json"},
+            )
+            if response.status_code == 200:
+                data = response.json()
+                self.current_state = data.get("state")
+                logger.info(
+                    "Pattern '%s' completed (%s setpoints), source_state=%s, state=%s",
+                    data.get("pattern", pattern), data.get("setpoint_count"),
+                    data.get("source_state"), self.current_state,
+                )
+                return True
+            logger.error("Failed to follow pattern '%s': %s", pattern, response.status_code)
+            logger.error(response.text)
+            try:
+                self.current_state = response.json().get("state", self.current_state)
+            except Exception:
+                pass
+            return False
+        except Exception as exc:
+            logger.error("An error occurred while following pattern '%s': %s", pattern, exc)
+            return False
+
     def start_rotating(
             self,
             yaw_deg: float = 90.0,
@@ -342,7 +450,7 @@ class CfPyCtrlApiClient:
         Args:
             sequence: Transition sequence, each element is a dictionary containing:
                 - action: Action to execute (activate_idle/begin_takeoff/begin_landing/navigate/
-                  start_rotating/start_spiral/fly_trajectory)
+                  start_rotating/start_spiral/fly_trajectory/follow_setpoints/follow_pattern)
                 - wait_state: State to wait for
                 - timeout: Wait timeout (optional)
                 - wait_time: Optional additional wait time in this state
@@ -350,6 +458,8 @@ class CfPyCtrlApiClient:
                 - trajectory_file or payload: Trajectory input (only for fly_trajectory action)
                 - yaw_deg/duration_s: Rotation parameters (only for start_rotating)
                 - angle/r0/rF/duration_s/clockwise: Spiral parameters (only for start_spiral)
+                - setpoints/takeoff_height/velocity: Waypoint path parameters (follow_setpoints)
+                - pattern/parameters/space/space_yaml: Pattern parameters (follow_pattern)
             batch_navigation: If True, send all navigation points at once. If False, send one point at a time.
 
         Returns:
@@ -401,6 +511,26 @@ class CfPyCtrlApiClient:
                 success = self.fly_trajectory(
                     trajectory_file=step.get("trajectory_file"),
                     payload=step.get("payload")
+                )
+                if not success or not self.wait_for_state(wait_state, timeout):
+                    return False
+            elif action == "follow_setpoints":
+                success = self.follow_setpoints(
+                    setpoints=step.get("setpoints"),
+                    takeoff_height=step.get("takeoff_height"),
+                    velocity=step.get("velocity"),
+                )
+                if not success or not self.wait_for_state(wait_state, timeout):
+                    return False
+            elif action == "follow_pattern":
+                success = self.follow_pattern(
+                    pattern=step.get("pattern", ""),
+                    parameters=step.get("parameters"),
+                    space=step.get("space"),
+                    space_yaml=step.get("space_yaml"),
+                    takeoff_height=step.get("takeoff_height"),
+                    velocity=step.get("velocity"),
+                    random_seed=step.get("random_seed"),
                 )
                 if not success or not self.wait_for_state(wait_state, timeout):
                     return False

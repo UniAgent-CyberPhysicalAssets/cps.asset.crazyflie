@@ -43,12 +43,12 @@ from typing import Optional, Tuple, Callable
 from pynput import keyboard
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-CLIENT_SRC = PROJECT_ROOT / "src" / "client"
+CLIENT_SRC = PROJECT_ROOT / "src"
 
 if str(CLIENT_SRC) not in sys.path:
     sys.path.insert(0, str(CLIENT_SRC))
 
-from cf_pyctrl_client import CfPyCtrlApiClient
+from cf_client import CfPyCtrlApiClient
 
 
 logging.basicConfig(

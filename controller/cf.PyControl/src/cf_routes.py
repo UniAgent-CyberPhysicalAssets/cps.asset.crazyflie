@@ -1,4 +1,6 @@
 import math
+import sys
+from pathlib import Path
 
 from flask import Blueprint, jsonify, request, current_app
 from statemachine import exceptions
@@ -6,7 +8,20 @@ from werkzeug.routing import BaseConverter, ValidationError
 
 from cf_positioning import Point3D
 
-# Define a blueprint
+
+TRAJECTORY_BUILDER_PLUGIN_DIR = (
+    Path(__file__).resolve().parents[1]
+    / "plugin"
+    / "trajectory-setpoint-builder"
+)
+if TRAJECTORY_BUILDER_PLUGIN_DIR.is_dir():
+    plugin_path = str(TRAJECTORY_BUILDER_PLUGIN_DIR)
+    if plugin_path not in sys.path:
+        sys.path.insert(0, plugin_path)
+
+from trajectory_setpoint_builder import TrajectorySetpointBuilder
+
+
 drone_blueprint = Blueprint('drone', __name__)
 DEBUG = False
 
@@ -16,7 +31,6 @@ def handle_transition_not_allowed_error(error):
     return jsonify({"error": str(error)}), 400
 
 
-# Print available URLs when the Flask server starts
 @drone_blueprint.route('/routes', methods=['GET'])
 def routes():
     urls = []
@@ -27,7 +41,6 @@ def routes():
     return jsonify({"routes": urls})
 
 
-# Define REST endpoints for each transition
 @drone_blueprint.route('/install', methods=['POST'])
 def install():
     drone = current_app.config['DRONE']
@@ -123,6 +136,237 @@ def append_navigation_goal(x, y, z):
     drone.targetPointsQueue.append(Point3D(x, y, z))
     return jsonify(
         {"message": f'Appended Target for Navigation to ({x}, {y}, {z})', "state": drone.get_current_state()})
+
+
+def _ready_estimated_position(drone):
+    """Return a validated current XYZ estimate or raise a clear error."""
+    estimator = drone.getPositionEstimator()
+    if not estimator.is_ready():
+        raise RuntimeError("Position estimator not ready yet")
+    position = tuple(float(value) for value in estimator.position_estimate)
+    if len(position) != 3 or not all(math.isfinite(value) for value in position):
+        raise ValueError(f"Invalid position estimate: {position!r}")
+    return estimator, position
+
+
+def _load_pattern_space(data, current_position, current_state):
+    """Resolve an inline or YAML space; otherwise center a default space locally."""
+    inline_space = data.get("space")
+    yaml_space = data.get("space_yaml")
+    if inline_space is not None and yaml_space is not None:
+        raise ValueError("Provide either 'space' or 'space_yaml', not both")
+
+    if inline_space is not None:
+        return TrajectorySetpointBuilder.validate_space_config(inline_space), False
+
+    if yaml_space is not None:
+        if not isinstance(yaml_space, str) or not yaml_space.strip():
+            raise ValueError("space_yaml must be a non-empty path string")
+        default_space_root = Path(__file__).resolve().parents[1]
+        allowed_root = Path(
+            current_app.config.get("TRAJECTORY_SPACE_DIR", default_space_root)
+        ).resolve()
+        candidate = Path(yaml_space)
+        if not candidate.is_absolute():
+            candidate = allowed_root / candidate
+        candidate = candidate.resolve()
+        try:
+            candidate.relative_to(allowed_root)
+        except ValueError as exc:
+            raise ValueError(
+                f"space_yaml must be inside the configured trajectory space directory: {allowed_root}"
+            ) from exc
+        return TrajectorySetpointBuilder.load_space_yaml(candidate), False
+
+    # Without a supplied space, center the requested pattern at the current estimator position.
+    x, y, z = current_position
+    params = data.get("parameters", {})
+    radius = float(params.get("radius", 0.5))
+    side_length = float(params.get("side_length", 1.0))
+    takeoff_height = data.get("takeoff_height")
+    if takeoff_height is None:
+        takeoff_height = 0.55
+    else:
+        takeoff_height = float(takeoff_height)
+    default_altitude = z if current_state == "hovering" else z + takeoff_height
+    altitude = float(params.get("altitude", default_altitude))
+    if not all(math.isfinite(value) for value in (radius, side_length, altitude)):
+        raise ValueError("radius, side_length, and altitude must be finite numbers")
+    if radius <= 0.0 or side_length <= 0.0:
+        raise ValueError("radius and side_length must be > 0")
+    if current_state == "idle" and altitude <= z:
+        raise ValueError("An IDLE-start pattern altitude must be above the current ground position")
+    extent = max(radius, side_length / 2.0, 0.5)
+    space = {
+        "home": {"x": x, "y": y, "z": z},
+        "range": {"x": extent, "y": extent, "z": max(0.0, altitude - z)},
+    }
+    params.setdefault("radius", radius)
+    params.setdefault("side_length", side_length)
+    params.setdefault("altitude", altitude)
+    data["parameters"] = params
+    return TrajectorySetpointBuilder.validate_space_config(space), True
+
+
+@drone_blueprint.route('/follow-setpoints', methods=['POST'])
+def follow_setpoints():
+    """Execute absolute [x, y, z, yaw_degrees] waypoints through FOLLOW_SETPOINTS.
+
+    From IDLE the state machine wraps the waypoint path in takeoff and landing.
+    From HOVERING it follows the path without initiating takeoff or landing.
+    """
+    drone = current_app.config['DRONE']
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Request body must be a JSON object"}), 400
+
+    try:
+        source_state = drone.get_current_state()
+        if source_state not in {"idle", "hovering"}:
+            return jsonify({
+                "error": "FOLLOW_SETPOINTS can only start from idle or hovering",
+                "state": source_state,
+            }), 409
+        try:
+            _ready_estimated_position(drone)
+        except RuntimeError as exc:
+            return jsonify({"error": str(exc), "state": source_state}), 409
+
+        setpoints = data.get("setpoints")
+        takeoff_height = data.get("takeoff_height")
+        velocity = data.get("velocity")
+        drone.set_follow_setpoints(
+            setpoints,
+            takeoff_height=takeoff_height if source_state == "idle" else None,
+            velocity=velocity,
+        )
+        drone.begin_follow_setpoints()
+        params = drone.get_follow_setpoints_params()
+        if params.get("error"):
+            raise RuntimeError(params["error"])
+        return jsonify({
+            "message": "Setpoint path completed",
+            "source_state": source_state,
+            "state": drone.get_current_state(),
+            "setpoint_count": params["setpoint_count"],
+            "completed": True,
+        })
+    except (TypeError, ValueError) as exc:
+        return jsonify({"error": str(exc), "state": drone.get_current_state()}), 400
+    except Exception as exc:
+        params = drone.get_follow_setpoints_params()
+        return jsonify({
+            "error": str(exc),
+            "operation_error": params.get("error"),
+            "state": drone.get_current_state(),
+        }), 500
+
+
+@drone_blueprint.route('/follow-pattern', methods=['POST'])
+def follow_pattern():
+    """Build a named pattern and execute its pattern-only waypoints.
+
+    Request fields: pattern, optional parameters, and either inline ``space``
+    or a server-local ``space_yaml`` path. When no space is supplied, the
+    current estimated pose becomes the pattern center.
+    """
+    drone = current_app.config['DRONE']
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Request body must be a JSON object"}), 400
+
+    try:
+        source_state = drone.get_current_state()
+        if source_state not in {"idle", "hovering"}:
+            return jsonify({
+                "error": "FOLLOW_SETPOINTS can only start from idle or hovering",
+                "state": source_state,
+            }), 409
+        try:
+            _, current_position = _ready_estimated_position(drone)
+        except RuntimeError as exc:
+            return jsonify({"error": str(exc), "state": source_state}), 409
+
+        pattern = data.get("pattern")
+        if not isinstance(pattern, str) or not pattern.strip():
+            raise ValueError("pattern must be a non-empty string")
+        pattern = pattern.strip().lower()
+        parameters = data.get("parameters", {})
+        if not isinstance(parameters, dict):
+            raise ValueError("parameters must be a JSON object")
+        data = dict(data)
+        data["parameters"] = dict(parameters)
+        space, generated_default_space = _load_pattern_space(data, current_position, source_state)
+        parameters = data["parameters"]
+        if generated_default_space:
+            altitude = float(parameters["altitude"])
+        else:
+            home = space["home"]
+            ranges = space["range"]
+            altitude = float(parameters.get("altitude", home["z"] + ranges["z"]))
+
+        setpoints = TrajectorySetpointBuilder.build(
+            [pattern],
+            space,
+            random_seed=data.get("random_seed"),
+            include_takeoff_landing=False,
+            pattern_parameters=parameters,
+        )
+        if not setpoints:
+            raise ValueError("The selected pattern generated no setpoints")
+
+        # When starting on the ground, preserve the suite's full-flight shape:
+        # take off, transit to the configured home at pattern altitude, execute
+        # the pattern, return home at altitude, then land via the state machine.
+        if source_state == "idle":
+            home = space["home"]
+            home_yaw = float(parameters.get("yaw", 0.0))
+            home_setpoint = (home["x"], home["y"], altitude, home_yaw)
+            setpoints = [home_setpoint] + list(setpoints) + [home_setpoint]
+
+        takeoff_height = data.get("takeoff_height")
+        if source_state == "idle":
+            if altitude <= current_position[2]:
+                raise ValueError(
+                    "Pattern altitude must be above the current ground position when starting from IDLE"
+                )
+            if takeoff_height is None:
+                takeoff_height = altitude - current_position[2]
+            else:
+                if isinstance(takeoff_height, bool):
+                    raise ValueError("takeoff_height must be a finite number > 0")
+                takeoff_height = float(takeoff_height)
+            if not math.isfinite(takeoff_height) or takeoff_height <= 0.0:
+                raise ValueError("takeoff_height must be a finite number > 0 when starting from IDLE")
+        else:
+            takeoff_height = None
+
+        drone.set_follow_setpoints(
+            setpoints,
+            takeoff_height=takeoff_height,
+            velocity=data.get("velocity"),
+        )
+        drone.begin_follow_setpoints()
+        params = drone.get_follow_setpoints_params()
+        if params.get("error"):
+            raise RuntimeError(params["error"])
+        return jsonify({
+            "message": f"Pattern '{pattern}' completed",
+            "pattern": pattern,
+            "source_state": source_state,
+            "state": drone.get_current_state(),
+            "setpoint_count": params["setpoint_count"],
+            "completed": True,
+        })
+    except (TypeError, ValueError) as exc:
+        return jsonify({"error": str(exc), "state": drone.get_current_state()}), 400
+    except Exception as exc:
+        params = drone.get_follow_setpoints_params()
+        return jsonify({
+            "error": str(exc),
+            "operation_error": params.get("error"),
+            "state": drone.get_current_state(),
+        }), 500
 
 
 @drone_blueprint.route('/fly-trajectory', methods=['POST'])

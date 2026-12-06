@@ -1,6 +1,7 @@
 import sys
 import time
 from abc import ABC, abstractmethod
+from typing import Optional
 
 import cflib.crtp
 from cflib.crazyflie import Crazyflie
@@ -51,8 +52,72 @@ except ImportError as e:
     ) from e
 
 
-DEFAULT_HEIGHT = 0.55
+DEFAULT_HEIGHT = 0.50
 DEFAULT_VELOCITY = 0.3
+
+
+def _normalize_follow_setpoints(setpoints):
+    """Validate absolute (x, y, z, yaw_degrees) waypoints."""
+    if not isinstance(setpoints, (list, tuple)) or not setpoints:
+        raise ValueError("setpoints must be a non-empty list")
+    normalized = []
+    for index, point in enumerate(setpoints):
+        if not isinstance(point, (list, tuple)) or len(point) != 4:
+            raise ValueError(
+                f"setpoints[{index}] must contain exactly [x, y, z, yaw_degrees]"
+            )
+        values = []
+        for axis, value in zip(("x", "y", "z", "yaw_degrees"), point):
+            if isinstance(value, bool):
+                raise ValueError(f"setpoints[{index}].{axis} must be a finite number")
+            try:
+                number = float(value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"setpoints[{index}].{axis} must be a finite number"
+                ) from exc
+            if not math.isfinite(number):
+                raise ValueError(f"setpoints[{index}].{axis} must be a finite number")
+            values.append(number)
+        normalized.append(tuple(values))
+    return normalized
+
+
+def _validate_follow_velocity(velocity):
+    """Validate an optional waypoint-following speed override.
+
+    ``None`` preserves the original Crazyflie Suite timing rule (2 seconds per
+    metre). An explicit value overrides that rule with distance / velocity.
+    """
+    if velocity is None:
+        return None
+    if isinstance(velocity, bool):
+        raise ValueError("velocity must be a finite number > 0")
+    try:
+        velocity = float(velocity)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("velocity must be a finite number > 0") from exc
+    if not math.isfinite(velocity) or velocity <= 0.0:
+        raise ValueError("velocity must be a finite number > 0")
+    return velocity
+
+
+FOLLOW_SETPOINT_PERIOD_S = 0.05
+FOLLOW_SETPOINT_ZERO_DISTANCE_WAIT_S = 5.0
+FOLLOW_SETPOINT_LEGACY_SECONDS_PER_METER = 2.0
+
+
+def _follow_setpoint_wait(distance: float, velocity: Optional[float] = None) -> float:
+    """Return the wait duration used by the original Crazyflie Suite follower."""
+    if distance == 0.0:
+        return FOLLOW_SETPOINT_ZERO_DISTANCE_WAIT_S
+    if velocity is None:
+        return distance * FOLLOW_SETPOINT_LEGACY_SECONDS_PER_METER
+    return distance / velocity
+
+
+def _distance_xyz(start, target) -> float:
+    return math.sqrt(sum((float(target[i]) - float(start[i])) ** 2 for i in range(3)))
 
 
 class CFOperationStrategy(ABC):
@@ -68,9 +133,37 @@ class CFOperationStrategy(ABC):
         self._multiranger_push_thread = None
         self._multiranger_push_finished_callback = None
         self._current_yaw_rad = 0.0
+        # Optional for external tracking systems (e.g. OptiTrack).
+        self._external_position_provider = None
 
     def set_multiranger_push_finished_callback(self, callback):
         self._multiranger_push_finished_callback = callback
+
+    def set_external_position_provider(self, provider=None):
+        """Register an optional callable returning the latest external XYZ pose.
+
+        When configured for a cflib operation, its result is sent through
+        ``cf.extpos.send_extpos`` on each 50 ms follower iteration. Pass ``None``
+        to disable it. The provider must return an ``(x, y, z)`` sequence or None.
+        """
+        if provider is not None and not callable(provider):
+            raise TypeError("external position provider must be callable or None")
+        self._external_position_provider = provider
+
+    def _send_external_position_if_configured(self, cf):
+        provider = self._external_position_provider
+        if provider is None:
+            return
+        position = provider()
+        if position is None:
+            return
+        try:
+            xyz = tuple(float(value) for value in position)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("external position provider must return three finite coordinates") from exc
+        if len(xyz) != 3 or not all(math.isfinite(value) for value in xyz):
+            raise ValueError("external position provider must return three finite coordinates")
+        cf.extpos.send_extpos(*xyz)
 
     def require_scf(self):
         if self._scf is None:
@@ -135,6 +228,11 @@ class CFOperationStrategy(ABC):
 
     @abstractmethod
     def run_sequence(self, sequence, origin_x, origin_y, origin_z, origin_yaw, loops: int = 1):
+        pass
+
+    @abstractmethod
+    def follow_setpoints_simple(self, setpoints, velocity: Optional[float] = None):
+        """Execute absolute (x, y, z, yaw_degrees) waypoints in order."""
         pass
 
     @abstractmethod
@@ -297,6 +395,75 @@ class HlCommanderCFOperationImpl(CFOperationStrategy):
             time.sleep(duration)
             time.sleep(0.1)
         # commander.stop()
+
+    def follow_setpoints_simple(self, setpoints, velocity: Optional[float] = None):
+        """Follow absolute XYZ/yaw waypoints using the original Suite algorithm.
+
+        Each waypoint is re-issued through ``cf.commander.send_position_setpoint``
+        every 50 ms for its calculated duration. With no explicit velocity the
+        original timing is retained: 5 s for a zero-distance point, otherwise
+        2 s per metre. ``velocity`` is an optional extension; when supplied, the
+        movement duration is distance / velocity. Setpoint yaw in degrees.
+        """
+        points = _normalize_follow_setpoints(setpoints)
+        velocity = _validate_follow_velocity(velocity)
+        scf = self.getSCF()
+        if scf is None:
+            raise RuntimeError(
+                f"{self.__class__.__name__} requires a SyncCrazyflie instance"
+            )
+        cf = scf.cf
+        commander = cf.commander
+
+        current_position = None
+        if self.mc is not None:
+            try:
+                current_position = tuple(float(v) for v in self.mc.get_position())
+                if len(current_position) != 3 or not all(math.isfinite(v) for v in current_position):
+                    current_position = None
+            except Exception:
+                current_position = None
+
+        try:
+            for index, point in enumerate(points):
+                x, y, z, yaw_deg = point
+                target_position = (x, y, z)
+                if current_position is None:
+                    distance = z if index == 0 else _distance_xyz(points[index - 1], target_position)
+                else:
+                    distance = _distance_xyz(current_position, target_position)
+
+                wait_s = _follow_setpoint_wait(distance, velocity)
+                self.printDebug(
+                    f"follow_setpoints_simple[{index + 1}/{len(points)}]: "
+                    f"target=({x:.3f}, {y:.3f}, {z:.3f}, yaw={yaw_deg:.1f}deg), "
+                    f"distance={distance:.3f}m, wait={wait_s:.2f}s"
+                )
+
+                time_passed = 0.0
+                while time_passed < wait_s:
+                    self._send_external_position_if_configured(cf)
+                    commander.send_position_setpoint(*point)
+                    time.sleep(FOLLOW_SETPOINT_PERIOD_S)
+                    time_passed += FOLLOW_SETPOINT_PERIOD_S
+
+                current_position = target_position
+                self._current_yaw_rad = math.radians(yaw_deg)
+                if self.mc is not None:
+                    self.mc._x, self.mc._y, self.mc._z = x, y, z
+
+        except BaseException:
+            try:
+                commander.send_stop_setpoint()
+                commander.send_notify_setpoint_stop()
+            except Exception as stop_exc:
+                self.printDebug(f"send_stop_setpoint after follower failure failed: {stop_exc}")
+            raise
+        else:
+            commander.send_stop_setpoint()
+            commander.send_notify_setpoint_stop()
+
+        self.printDebug(f"follow_setpoints_simple completed ({len(points)} setpoints)")
 
     def rotate_yaw_simple(self, yaw_deg: float = 90.0, duration_s: float = 1.0):
         self.require_scf()
@@ -629,6 +796,29 @@ class DebugLoggingCFOperationImpl(CFOperationStrategy):
         time.sleep(self.timeSleep)
         self.printDebug("\tRunSequence: Finished.")
 
+    def follow_setpoints_simple(self, setpoints, velocity: Optional[float] = None):
+        """Simulate the original Suite follower's point timing for debug runs."""
+        points = _normalize_follow_setpoints(setpoints)
+        velocity = _validate_follow_velocity(velocity)
+        current_position = None
+        for index, point in enumerate(points):
+            target_position = point[:3]
+            if current_position is None:
+                distance = point[2]
+            else:
+                distance = _distance_xyz(current_position, target_position)
+            wait_s = _follow_setpoint_wait(distance, velocity)
+            self.printDebug(
+                f"Debug follow_setpoints_simple[{index + 1}/{len(points)}]: "
+                f"target={point}, distance={distance:.3f}m, wait={wait_s:.2f}s"
+            )
+            time_passed = 0.0
+            while time_passed < wait_s:
+                time.sleep(FOLLOW_SETPOINT_PERIOD_S)
+                time_passed += FOLLOW_SETPOINT_PERIOD_S
+            current_position = target_position
+        self.printDebug(f"Debug follow_setpoints_simple completed ({len(points)} setpoints)")
+
     def rotate_yaw_simple(self, yaw_deg: float = 90.0, duration_s: float = 2.0):
         self.printDebug(
             f"Debug rotate yaw: yaw_deg={yaw_deg}, duration_s={duration_s}"
@@ -751,6 +941,61 @@ class RosTopicCFOperationImpl(CFOperationStrategy, Node):
         msg.duration.sec = 2
         self.goto_pub.publish(msg)
         self.wait_navigation_complete(targetPoint)
+
+    def follow_setpoints_simple(self, setpoints, velocity: Optional[float] = None):
+        """Follow absolute waypoints with ds-crazyflie's GoTo API.
+
+        ROS does not expose the legacy low-level commander stream, so the closest
+        backend-equivalent behaviour is one GoTo per waypoint using the original
+        Suite's distance-based timing (including its 5 s repeated-point dwell).
+        """
+        points = _normalize_follow_setpoints(setpoints)
+        velocity = _validate_follow_velocity(velocity)
+        current_position = None
+        try:
+            current_position = tuple(
+                float(value) for value in self.positionEstimator.position_estimate
+            )
+            if len(current_position) != 3 or not all(math.isfinite(v) for v in current_position):
+                current_position = None
+        except Exception:
+            current_position = None
+
+        for index, (x, y, z, yaw_deg) in enumerate(points):
+            target = (x, y, z)
+            if current_position is None:
+                distance = z if index == 0 else _distance_xyz(points[index - 1], target)
+            else:
+                distance = _distance_xyz(current_position, target)
+            duration_s = _follow_setpoint_wait(distance, velocity)
+            yaw_rad = math.radians(yaw_deg)
+
+            msg = GoTo()
+            msg.group_mask = 0
+            msg.relative = False
+            msg.linear = False
+            msg.goal = Point(x=x, y=y, z=z)
+            msg.yaw = yaw_rad
+            duration = Duration()
+            duration.sec = int(duration_s)
+            duration.nanosec = int((duration_s - int(duration_s)) * 1e9)
+            msg.duration = duration
+            self.goto_pub.publish(msg)
+
+            # The ROS backend provides a single GoTo command rather than a 50 ms
+            # stream; wait for its legacy-compatible duration, then verify arrival.
+            time.sleep(duration_s)
+            reached = self.wait_navigation_complete(
+                Point3D(x, y, z), timeout=max(2.0, duration_s * 0.25)
+            )
+            if not reached:
+                raise RuntimeError(
+                    f"ROS waypoint {index + 1}/{len(points)} not reached: "
+                    f"target=({x}, {y}, {z})"
+                )
+            current_position = target
+
+        self.printDebug(f"ROS follow_setpoints_simple completed ({len(points)} setpoints)")
 
     def run_sequence(self, sequence, origin_x, origin_y, origin_z, origin_yaw, loops: int = 1):
         """

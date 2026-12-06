@@ -1,13 +1,20 @@
+
+
 #!/usr/bin/env bash
 # Activate, take off, move +Y by 15 cm, fly one default circle, return, land.
 # Reads the current position from the cf.PyControl WebSocket because
 # /navigate/<x>/<y>/<z> requires absolute coordinates.
 #
 # Usage:
-#   ./spiral-flight.sh [base-url] [websocket-host] [websocket-port] [y-offset-m]
+#   ./opening-sequence-circle.sh [base-url] [websocket-host] [websocket-port] [y-offset-m] [mode]
 #
-# Example:
-#   ./spiral-flight.sh http://127.0.0.1:5000 127.0.0.1 8765 0.15
+# Modes:
+#   right  Counterclockwise circle (default)
+#   left   Clockwise circle
+#
+# Examples:
+#   ./opening-sequence-circle.sh http://127.0.0.1:5000 127.0.0.1 8765 0.15 right
+#   ./opening-sequence-circle.sh http://127.0.0.1:5001 127.0.0.1 8766 0.15 left
 #
 # The service must be started with --wsendpoint --wsport 8765.
 
@@ -17,7 +24,27 @@ BASE_URL="${1:-http://127.0.0.1:5000}"
 WS_HOST="${2:-127.0.0.1}"
 WS_PORT="${3:-8765}"
 Y_OFFSET="${4:-0.15}"
+MODE="${5:-right}"
 BASE_URL="${BASE_URL%/}"
+
+# From the operator's perspective, the right drone circles counterclockwise,
+# while the left drone circles clockwise. Only the spiral direction changes.
+MODE="$(printf '%s' "$MODE" | tr '[:upper:]' '[:lower:]')"
+case "$MODE" in
+  right)
+    CLOCKWISE=false
+    SPIRAL_DIRECTION="counterclockwise"
+    ;;
+  left)
+    CLOCKWISE=true
+    SPIRAL_DIRECTION="clockwise"
+    ;;
+  *)
+    echo "Error: mode must be 'right' or 'left' (received: ${MODE})." >&2
+    echo "Usage: $0 [base-url] [websocket-host] [websocket-port] [y-offset-m] [right|left]" >&2
+    exit 2
+    ;;
+esac
 
 if ! command -v curl >/dev/null 2>&1; then
   echo "Error: curl is required." >&2
@@ -97,7 +124,7 @@ post_spiral() {
     --connect-timeout 3 \
     -X POST "${BASE_URL}/start_spiral" \
     -H 'Content-Type: application/json' \
-    -d '{"angle":6.283185307179586,"r0":0.3,"rF":0.3,"duration_s":8.0,"clockwise":false}'
+    -d "{\"angle\":6.283185307179586,\"r0\":0.25,\"rF\":0.25,\"duration_s\":8.0,\"clockwise\":${CLOCKWISE}}"
 }
 
 get_current_state() {
@@ -169,7 +196,7 @@ curl --fail --silent --show-error --connect-timeout 3 \
   -H 'Content-Type: application/json' -d '{}'
 echo
 
-echo "4/6 Executing one full counterclockwise circle (radius 0.5 m, duration 8 s)..."
+echo "4/6 Executing one full ${SPIRAL_DIRECTION} circle (mode=${MODE}, radius 0.3 m, duration 8 s)..."
 post_spiral
 echo
 
